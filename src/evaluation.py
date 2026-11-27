@@ -319,35 +319,73 @@ class Mode(str, Enum):
     VERBOSE = "verbose"
     EVALUATION = "evaluation"
     PRODUCTION = "production"
+    TIMING = "timing"           # production compute path + per-stage timing
+
+
 class StageTimer:
-    """No-op outside EVALUATION mode; accumulates per-stage wall clock in it."""
+    """
+    Per-stage wall clock, active in EVALUATION and TIMING mode (production
+    pays nothing). The GPU is synchronised at both ends of every stage so
+    asynchronous GPU work is billed to the stage that launched it.
+    """
 
     def __init__(self, mode: Mode):
-        self.mode = mode
-        self.totals = defaultdict(float)
-        self.counts = defaultdict(int)
+        self.enabled = mode in (Mode.EVALUATION, Mode.TIMING)
+        self.cuda_sync = False
+        if self.enabled:
+            import torch
+            self.cuda_sync = torch.cuda.is_available()
+        self.samples = defaultdict(list)
+        self.frame_times = []
+        self._t_first = None
+        self._t_last = None
+
+    def _sync(self):
+        if self.cuda_sync:
+            import torch
+            torch.cuda.synchronize()
 
     @contextmanager
     def stage(self, name: str):
-        if self.mode != Mode.EVALUATION:
+        if not self.enabled:
             yield
             return
+        self._sync()
         t0 = time.perf_counter()
         try:
             yield
         finally:
-            self.totals[name] += time.perf_counter() - t0
-            self.counts[name] += 1
+            self._sync()
+            self.samples[name].append(time.perf_counter() - t0)
+
+    def frame_done(self, seconds: float):
+        """Record one frame's end-to-end latency (input ready -> pose out)."""
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        self.frame_times.append(seconds)
+        if self._t_first is None:
+            self._t_first = now
+        self._t_last = now
 
     def report(self):
-        if self.mode != Mode.EVALUATION or not self.totals:
+        if not self.enabled or not self.samples:
             return
-        print("\n=== Stage timing (mean per call) ===")
-        order = sorted(self.totals, key=lambda k: -self.totals[k])
-        grand = sum(self.totals.values())
-        for name in order:
-            n, total = self.counts[name], self.totals[name]
-            print(f"  {name:<22s}: {total/n*1000:8.3f} ms/frame  "
-                  f"(n={n:5d}, total {total:7.3f}s, {100*total/grand:5.1f}%)")
-        print(f"  {'TOTAL (summed)':<22s}: "
-              f"{grand/max(self.counts[order[0]],1)*1000:8.3f} ms/frame\n")
+        n_frames = len(self.frame_times) or max((len(v) for v in self.samples.values()), default=1)
+        print("\n=== Stage timing (ms per frame; mean over frames the stage ran) ===")
+        print(f"  {'stage':<22s} {'mean':>8s} {'median':>8s} {'p95':>8s} {'n':>6s} {'share':>7s}")
+        per_frame_total = {k: sum(v) / n_frames for k, v in self.samples.items()}
+        grand = sum(per_frame_total.values())
+        for name in sorted(self.samples, key=lambda k: -per_frame_total[k]):
+            a = np.asarray(self.samples[name]) * 1000.0
+            print(f"  {name:<22s} {a.mean():8.2f} {np.median(a):8.2f} {np.percentile(a, 95):8.2f} "
+                  f"{len(a):6d} {100 * per_frame_total[name] / max(grand, 1e-12):6.1f}%")
+        print(f"  {'SUM of stages':<22s} {grand * 1000:8.2f}   (per frame, averaged over {n_frames} frames)")
+        if self.frame_times:
+            f = np.asarray(self.frame_times) * 1000.0
+            print(f"  {'END-TO-END latency':<22s} {f.mean():8.2f} {np.median(f):8.2f} {np.percentile(f, 95):8.2f} "
+                  f"{len(f):6d}")
+            if len(f) > 1 and self._t_last > self._t_first:
+                fps = (len(f) - 1) / (self._t_last - self._t_first)
+                print(f"  {'THROUGHPUT':<22s} {fps:8.2f} frames/s ({1000.0 / fps:.1f} ms/frame)")
+        print()

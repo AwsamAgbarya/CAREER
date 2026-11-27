@@ -13,8 +13,20 @@ from utils.model import VmambaSegmentor
 
 
 class KeypointPredictor:
+    """
+    VMamba heatmap regressor. Returns sigmoid heatmaps (B, K, H, W) on the
+    input device, so post-processing can stay on the GPU.
 
-    def __init__(self, weights, num_keypoints = 6, input_size = 256, device = 'cuda', warmup_passes = 1):
+    On CUDA the forward pass for the pipeline's fixed (batch, 3, size, size)
+    input is captured once as a CUDA graph and replayed every frame. The
+    network launches ~800 small kernels per forward, so eager execution is
+    bound by CPU launch overhead; replay removes it (~18 ms instead of
+    28-100 ms on the RTX 4070 laptop, bit-identical output). If capture
+    fails on some platform the predictor runs eager (`graph_status` says
+    which).
+    """
+
+    def __init__(self, weights, num_keypoints = 11, input_size = 256, device = 'cuda', batch = 2):
         self.device        = torch.device(device)
         self.input_size    = input_size
         self.num_keypoints = num_keypoints
@@ -25,46 +37,56 @@ class KeypointPredictor:
         # Trainer saves under 'model_state_dict'; fall back for raw state_dict saves
         state_dict = ckpt['model_state_dict'] if 'model_state_dict' in ckpt else ckpt
         self.model.load_state_dict(state_dict, strict=True)
-
         self.model.eval()
-        self._warmup(warmup_passes)
 
-    def _warmup(self, n = 3):
-        """Kick-start CUDA kernels with n random forward passes."""
-        dummy = torch.randn(1, 3, self.input_size, self.input_size, device=self.device)
-        with torch.no_grad():
-            for _ in range(n):
-                self._infer(dummy)
+        self._graph = None
+        self._static_in = None
+        self._static_out = None
         if self.device.type == 'cuda':
-            torch.cuda.synchronize()
+            self.graph_status = self._build_graph(int(batch))
+        else:
+            self.graph_status = "eager (not on CUDA)"
 
-    def _infer(self, tensor):
+    def _infer(self, tensor, cache_enabled = True):
         """Forward pass → sigmoid-activated heatmaps (B, K, H, W)."""
         autocast_ctx = (
-            torch.autocast(device_type='cuda')
+            torch.autocast(device_type='cuda', cache_enabled=cache_enabled)
             if self.device.type == 'cuda'
             else contextlib.nullcontext()
         )
         with autocast_ctx:
-            logits = self.model(tensor)
-        return logits
+            return self.model(tensor)
 
     @torch.no_grad()
-    def forward(self, image):
-        """
-        Run keypoint detection on a single image or batch.
+    def _build_graph(self, batch):
+        try:
+            static_in = torch.zeros((batch, 3, self.input_size, self.input_size), device=self.device)
+            # Warm up on a side stream (required before capture); this also
+            # compiles / autotunes the Triton kernels.
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    self._infer(static_in, cache_enabled=False)
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
 
-        Returns
-        -------
-        coords   : np.ndarray  (K, 2) or (B, K, 2) — [x, y] pixel coords
-        heatmaps : torch.Tensor (K, H, W) or (B, K, H, W) — sigmoid heatmaps on CPU
-        """
-        # Batch of tensors (B, 3, H, W) passed directly (your pipeline case)
-        if image.ndim == 3:
-            image = image.unsqueeze(0)
-        heatmaps = self._infer(image)
-        return heatmaps.cpu()
+            graph = torch.cuda.CUDAGraph()
+            # Autocast's weight cache must be off while capturing.
+            with torch.cuda.graph(graph):
+                static_out = self._infer(static_in, cache_enabled=False)
+            torch.cuda.synchronize()
+        except Exception as e:                     # capture unsupported by some op
+            return f"eager (CUDA graph capture failed: {type(e).__name__}: {e})"
+        self._graph, self._static_in, self._static_out = graph, static_in, static_out
+        return f"CUDA graph (batch {batch})"
 
-
+    @torch.no_grad()
     def __call__(self, image):
-        return self.forward(image)
+        """image: (B, 3, H, W) float on the model's device -> heatmaps (B, K, H, W)."""
+        if self._graph is not None and image.shape == self._static_in.shape:
+            self._static_in.copy_(image)
+            self._graph.replay()
+            # The graph's output buffer is overwritten by the next replay.
+            return self._static_out.clone()
+        return self._infer(image)

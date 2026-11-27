@@ -1,4 +1,3 @@
-
 """
 Decides, jointly for the left and right views, which detected hole corresponds
 to which 3D model point.
@@ -19,62 +18,21 @@ The matcher makes the decision jointly and geometrically:
    it is what breaks ties when the whitened-angle heuristic is ambiguous.
 5. Add a temporal continuity term, so a marginally-better-scoring flip has
    to genuinely beat the incumbent to win.
-6. Optionally swap in a channel's runner-up heat-map peak if that lowers the
+6. When the top two labellings are nearly tied, let a stereo PnP scorer
+   arbitrate.
+7. Swap in a channel's runner-up heat-map peak if that lowers the
    reprojection error -- when the network is unsure the right hole is often
-   the second peak, and throwing the channel away loses information you
-   already have.
-7. Optionally down-weight tightly-clustered hole pairs before the points
-   leave the matcher, so a pair that contributes one constraint does not
-   enter PnP carrying the weight of two.
+   the second peak.
 
 The output is a SHARED model-index set with the matching 2D points from both
-views, so "filter the same ones on the left and the right" is structural
-rather than something enforced afterwards by an intersection of keep-masks.
+views, so "filter the same ones on the left and the right" is structural.
 
-What was removed, and why
---------------------------
-This is a de-cluttered version of the matcher. Two mechanisms were removed
-entirely rather than just disabled, based on the ablation study:
-
-* Handedness / mirror search. The object's front-facing direction is a
-  mandatory external input to this pipeline (it is never inferred), so the
-  viewing chirality is known a priori and cannot flip -- there is no mirror
-  hypothesis to disambiguate. Ablating it (`handedness:off`,
-  `handedness:never-lock`) changed nothing on real data, which is the
-  expected result of a guard against a situation that structurally cannot
-  occur here, not evidence that chirality checking is generally useless.
-  Removing it halves the spin-hypothesis search space in `cyclic_match`.
-* The "drop" and "static" adjacent-pair pruning modes. Both changed the
-  denominator of the labelling-accuracy metric (fewer points are scored),
-  which makes the accuracy numbers look better while the actual pose
-  (rotation median and p95) got slightly *worse*. Keeping them around
-  invites exactly the kind of metric artifact a reviewer will catch.
-  "downweight" is kept: it changes no labelling decision, costs about
-  0.1 ms/frame, and is the statistically correct handling of two
-  correlated-error observations (see `find_angular_clusters`).
-
-Two mechanisms are kept even though they never fired on this test set,
-because "never fired" here means "the data was never hard enough", not
-"the mechanism is unreachable": `min_axis_ratio` (extreme-obliquity guard)
-and `max_rms_px` (last-resort homography residual gate). Both cost a single
-comparison per frame. See the paper notes in the ablation report before
-citing either as a demonstrated contribution on this dataset.
-
-Instrumentation
-----------------
-`StereoRingMatcher.prof` is a `MatcherProfiler`: per-stage wall clock plus
-firing rates for the remaining optional mechanisms (runner-up swap, PnP
-arbitration, the axis-ratio gate). It is off by default; construct with
-`profile=True` or set `matcher.prof.enabled`. `LabellingEvaluator` scores
-labelling accuracy against ground truth and tabulates rejection reasons; it
-is evaluation-mode only and never touched on the production path.
+The viewing chirality is not searched: the object's front-facing direction
+is a mandatory input to the pipeline, so the traversal direction is known.
 """
 
 from __future__ import annotations
 
-import time
-from collections import Counter
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -86,27 +44,6 @@ def wrap_pi(x):
     """Wrap angle(s) (radians) into (-pi, pi]."""
     x = np.asarray(x, dtype=np.float64)
     return (x + np.pi) % TWO_PI - np.pi
-
-
-class Reason:
-    """
-    Stable machine-readable rejection codes.
-
-    `MatchResult.reason` keeps the human-readable sentence (with the numbers
-    in it); `MatchResult.reason_code` is one of these, so failure analysis is
-    a `Counter` over a fixed vocabulary instead of a regex over prose.
-    """
-    OK = "ok"
-    FEW_CHANNELS = "few_shared_channels"
-    EDGE_ON = "edge_on_view"
-    NO_CYCLIC = "no_cyclic_labelling"
-    NO_HOMOGRAPHY = "no_homography_explains_it"
-    FEW_ASSIGNED = "too_few_assigned"
-    FEW_AFTER_PRUNE = "too_few_after_prune"
-    RMS = "rms_above_max"
-
-    ALL = (OK, FEW_CHANNELS, EDGE_ON, NO_CYCLIC, NO_HOMOGRAPHY,
-           FEW_ASSIGNED, FEW_AFTER_PRUNE, RMS)
 
 
 # --------------------------------------------------------------------------- #
@@ -130,11 +67,7 @@ def _conic_design(pts: np.ndarray):
 
 
 def _fit_conic(pts: np.ndarray) -> np.ndarray:
-    """
-    Fit a general conic to `pts`, batched over any leading dimensions:
-    (..., K, 2) -> (..., 6). Uses the right null vector of the design matrix,
-    so `full_matrices=True` is required.
-    """
+    """Fit a general conic to `pts`, batched: (..., K, 2) -> (..., 6)."""
     D, unscale = _conic_design(np.asarray(pts, np.float64))
     _, _, Vt = np.linalg.svd(D, full_matrices=True)
     return Vt[..., -1, :] / unscale
@@ -202,18 +135,9 @@ def robust_whitening(pts: np.ndarray, center: np.ndarray, ransac_iters: int = 32
                       rng: np.random.Generator = None):
     """
     Fit an ellipse to `pts` with a direct-conic model, robustified by RANSAC
-    over minimal 5-point subsets, then refit on the consensus set.
-
-    KEEP, but read this before citing it as a demonstrated contribution: on
-    the real test set (9.66/10 clean detections per frame), `whiten:no-RANSAC`
-    (direct conic on all points, no consensus step) scores within noise of
-    this. RANSAC's value here is not outlier rejection -- there are almost no
-    outliers to reject -- it is protecting against an occasional ill
-    conditioned 5-point sample producing a degenerate conic; `ransac:8`
-    (8 iterations instead of 32) measurably hurts, because fewer draws lower
-    the odds of finding one well-conditioned sample. Keep the mechanism, but
-    report it as an untested-on-this-data safeguard for noisier real
-    detections, not as a proven accuracy gain.
+    over minimal 5-point subsets, then refit on the consensus set. RANSAC here
+    mainly protects against an ill-conditioned sample producing a degenerate
+    conic; 32 draws are needed for that, 8 measurably hurt.
 
     Returns
     -------
@@ -278,11 +202,7 @@ def whitened_angles(pts: np.ndarray, c: np.ndarray, T: np.ndarray) -> np.ndarray
 
 
 def _axis_ratio(T) -> float:
-    """
-    Minor/major axis ratio of the fitted ellipse. T maps the ellipse onto the
-    unit circle, so its eigenvalues are the reciprocal semi-axes and the ratio
-    falls straight out. ~1.0 head on, ~0.0 edge on.
-    """
+    """Minor/major axis ratio of the fitted ellipse (~1 head on, ~0 edge on)."""
     ev = np.abs(np.linalg.eigvalsh(np.asarray(T, np.float64)))
     hi = float(ev.max())
     return float(ev.min() / hi) if hi > 1e-12 else 0.0
@@ -379,9 +299,7 @@ def dlt_rms_batch(model_pts: np.ndarray, img_pts: np.ndarray,
     """
     Weighted DLT reprojection rms for a BATCH of candidate image point sets
     against one fixed model: `model_pts` (N,2), `img_pts` (B,N,2) -> (B,).
-
-    Every hypothesis is scored in a single stacked SVD instead of one solve
-    each -- this is what keeps the runner-up peak search exhaustive.
+    Every hypothesis is scored in a single stacked SVD.
     """
     model_pts = np.asarray(model_pts, np.float64)
     img_pts = np.asarray(img_pts, np.float64)
@@ -493,21 +411,13 @@ def cyclic_match(model_ang: np.ndarray, aL: np.ndarray, aR: np.ndarray,
     slots described by `model_ang`, via the order-preserving DP above.
 
     The object's spin (which model slot the first detection corresponds to)
-    is the only combinatorial unknown -- the viewing handedness is NOT
-    searched here, because the object's front-facing direction is a
-    mandatory external input to this pipeline and fixes the traversal
-    direction a priori. Every rotation of the model sequence is tried; that
-    is necessary because the DP itself is a linear (non-wraparound)
-    alignment, so rolling the seam guarantees the true cyclic-consistent
-    alignment is found regardless of where it falls.
+    is the only combinatorial unknown. Every rotation of the model sequence is
+    tried, because the DP itself is a linear (non-wraparound) alignment.
+    Temporal continuity is applied later as a soft prior, not as a gate here:
+    the ring is close enough to rotationally symmetric that a hard window can
+    lock in a wrong labelling.
 
-    NOT gated by the temporal prior: a hard temporal window was tried and
-    removed (the ring is close enough to rotationally symmetric that a
-    spin-shifted labelling reprojects almost as well as the correct one, so
-    a hard window can lock in a wrong labelling with no signal to detect it).
-    Temporal continuity is applied as a soft prior in `_temporal_penalty`.
-
-    Returns (hyps, n_enumerated, n_searched), where each hypothesis dict has:
+    Returns the top-k hypotheses, each a dict with:
         labels     (n,) int64 model-slot index per detection in `aL`'s order,
                    or -1 for a skipped detection.
         cost       total DP cost (angular units).
@@ -518,7 +428,7 @@ def cyclic_match(model_ang: np.ndarray, aL: np.ndarray, aR: np.ndarray,
     model_ang = np.asarray(model_ang, np.float64)
     n, M = len(aL), len(model_ang)
     if n == 0 or M == 0:
-        return [], 0, 0
+        return []
 
     model_order = np.argsort(model_ang)
     mang_sorted = model_ang[model_order]
@@ -552,7 +462,7 @@ def cyclic_match(model_ang: np.ndarray, aL: np.ndarray, aR: np.ndarray,
     n_assigned = (labels >= 0).sum(axis=1)
     alive = np.isfinite(total) & (n_assigned > 0)
     if not alive.any():
-        return [], int(len(sel)), int(len(sel))
+        return []
 
     idx = np.flatnonzero(alive)
     idx = idx[np.lexsort((-n_assigned[idx], total[idx]))]
@@ -567,177 +477,7 @@ def cyclic_match(model_ang: np.ndarray, aL: np.ndarray, aR: np.ndarray,
                      "n_assigned": int(n_assigned[h])})
         if len(hyps) >= topk:
             break
-    return hyps, int(len(sel)), int(len(sel))
-
-
-# --------------------------------------------------------------------------- #
-# adjacent-hole clustering
-# --------------------------------------------------------------------------- #
-
-def find_angular_clusters(model_ang: np.ndarray, sep_rad: float):
-    """
-    Group model slots whose angular neighbours are closer than `sep_rad` into
-    clusters. A 10-hole ring built from 7 slots with 3 of them doubled comes
-    back as 3 clusters of 2 and 4 singletons.
-
-    Returns a list of lists of model indices, each in increasing-angle order,
-    covering every slot exactly once.
-    """
-    model_ang = np.asarray(model_ang, np.float64)
-    n = len(model_ang)
-    if n < 2:
-        return [[i] for i in range(n)]
-    order = np.argsort(model_ang)
-    a = model_ang[order]
-    gaps = np.diff(np.concatenate([a, [a[0] + TWO_PI]]))
-    close = gaps < sep_rad
-    if close.all():
-        return [[int(i)] for i in range(n)]
-    start = int(np.flatnonzero(~close)[0]) + 1
-    clusters, cur = [], [int(order[start % n])]
-    for step in range(1, n):
-        i = (start + step - 1) % n
-        j = (start + step) % n
-        if close[i]:
-            cur.append(int(order[j]))
-        else:
-            clusters.append(cur)
-            cur = [int(order[j])]
-    clusters.append(cur)
-    return clusters
-
-
-# --------------------------------------------------------------------------- #
-# profiling / firing rates
-# --------------------------------------------------------------------------- #
-
-class MatcherProfiler:
-    """
-    Per-stage wall clock plus firing rates for the optional mechanisms that
-    remain in the matcher. Counters are plain integer increments and always
-    on; the stage timers are gated by `enabled` so the production path pays
-    nothing.
-
-    The point of the firing rates is to answer "does this mechanism ever
-    actually do anything, and when it does, does it help?" -- a stage that
-    costs time and fires on 0% of frames is not a safeguard, it is dead code.
-    """
-
-    STAGES = ("whiten", "enumerate", "score", "arbitrate", "polish", "prune", "total")
-
-    def __init__(self, enabled: bool = False):
-        self.enabled = bool(enabled)
-        self.reset()
-
-    def reset(self):
-        self.t = {k: 0.0 for k in self.STAGES}
-        self.c = {k: 0 for k in self.STAGES}
-        self.frames = 0
-        self.frames_ok = 0
-        self.reasons = Counter()
-
-        self.axis_ratios = []
-        self.axis_gate_fired = 0
-
-        self.hyp_enumerated = 0
-        self.hyp_searched = 0
-
-        self.arb_close_frames = 0
-        self.arb_frames = 0
-        self.arb_changed = 0
-        self.arb_candidates = 0
-
-        self.polish_frames = 0
-        self.polish_fired_frames = 0
-        self.polish_channels = 0
-        self.polish_gains = []
-
-        self.prune_frames = 0
-        self.prune_fired_frames = 0
-
-        self.n_points = []
-
-    @contextmanager
-    def stage(self, name: str):
-        if not self.enabled:
-            yield
-            return
-        t0 = time.perf_counter()
-        try:
-            yield
-        finally:
-            self.t[name] += time.perf_counter() - t0
-            self.c[name] += 1
-
-    # ---------------------------------------------------------------- report
-    def report(self, stream=None) -> str:
-        f = max(self.frames, 1)
-        L = []
-        add = L.append
-        add("=== StereoRingMatcher profile ===")
-        add(f"frames: {self.frames} matched: {self.frames_ok} "
-            f"({100.0 * self.frames_ok / f:.1f}%)")
-
-        if self.enabled and self.c.get("total"):
-            add("")
-            add("-- stage timing (mean ms per frame it ran) --")
-            tot = self.t.get("total", 0.0)
-            for k in self.STAGES:
-                if not self.c[k]:
-                    continue
-                share = 100.0 * self.t[k] / tot if tot > 0 and k != "total" else 100.0
-                add(f"  {k:<12s} {self.t[k] / self.c[k] * 1e3:7.3f} ms "
-                    f"(n={self.c[k]:5d}, {share:5.1f}%)")
-
-        add("")
-        add("-- rejection breakdown --")
-        for code in Reason.ALL:
-            if code == Reason.OK:
-                continue
-            k = self.reasons.get(code, 0)
-            if k:
-                add(f"  {code:<26s} {k:5d} ({100.0 * k / f:5.1f}%)")
-        other = {k: v for k, v in self.reasons.items() if k not in Reason.ALL}
-        for k, v in sorted(other.items(), key=lambda kv: -kv[1]):
-            add(f"  {k:<26s} {v:5d} ({100.0 * v / f:5.1f}%) [uncoded]")
-        if not self.reasons:
-            add("  (none)")
-
-        add("")
-        add("-- firing rates --")
-        if self.axis_ratios:
-            ar = np.asarray(self.axis_ratios)
-            add(f"  min_axis_ratio gate : fired {self.axis_gate_fired}/{self.frames} "
-                f"({100.0 * self.axis_gate_fired / f:.2f}%)")
-            add(f"  observed axis ratio: min={ar.min():.3f} p1={np.percentile(ar, 1):.3f} "
-                f"p50={np.percentile(ar, 50):.3f} max={ar.max():.3f}")
-        if self.hyp_enumerated:
-            add(f"  spin hypotheses     : {self.hyp_enumerated / f:.0f} enumerated per frame")
-        add(f"  PnP arbitration     : ran on {self.arb_frames}/{self.frames} frames "
-            f"({100.0 * self.arb_frames / f:.1f}%)")
-        add(f"  changed the winner {self.arb_changed}/{max(self.arb_frames, 1)} "
-            f"({100.0 * self.arb_changed / max(self.arb_frames, 1):.1f}% of runs), "
-            f"{self.arb_candidates} PnP solves total")
-        if self.polish_frames:
-            g = np.asarray(self.polish_gains) if self.polish_gains else np.zeros(0)
-            add(f"  runner-up swap      : fired on {self.polish_fired_frames}/{self.polish_frames} "
-                f"frames ({100.0 * self.polish_fired_frames / max(self.polish_frames, 1):.1f}%), "
-                f"{self.polish_channels} channels swapped")
-            if g.size:
-                add(f"    mean rms gain when it fires: {g.mean():.3f} px "
-                    f"(median {np.median(g):.3f}, max {g.max():.3f})")
-        if self.prune_frames:
-            add(f"  adjacent-pair downweight : fired on {self.prune_fired_frames}/{self.prune_frames} frames")
-        if self.n_points:
-            npts = np.asarray(self.n_points)
-            add(f"  points emitted      : mean {npts.mean():.2f} min {npts.min()} max {npts.max()}")
-
-        text = "\n".join(L)
-        if stream is None:
-            print(text)
-        else:
-            stream.write(text + "\n")
-        return text
+    return hyps
 
 
 # --------------------------------------------------------------------------- #
@@ -755,14 +495,8 @@ class MatchResult:
     w_right: np.ndarray = field(default_factory=lambda: np.zeros(0, np.float64))
     rms_left: float = float("inf")
     rms_right: float = float("inf")
-    score: float = float("inf")
     delta: float = 0.0
-    axis_ratio: float = 1.0
     reason: str = ""
-    reason_code: str = ""
-    # audit trail for the optional mechanisms
-    dropped_model_idx: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
-    n_swapped: int = 0
 
     @property
     def n(self) -> int:
@@ -782,51 +516,16 @@ class StereoRingMatcher:
                        homography re-scoring do the real discrimination.
     skip_deg           penalty for leaving a detection unassigned.
     topk               number of DP hypotheses re-scored by homography.
-                       6 already matches the accuracy of re-scoring 10 on the
-                       real test set; re-scoring only 3 measurably loses.
     temporal_weight    weight on continuity with the previous frame's spin.
     max_rms_px         reject the frame if the best labelling still cannot be
-                       explained by a plane homography to this accuracy. Cheap
-                       last-resort guard; did not fire on the real test set.
+                       explained by a plane homography to this accuracy.
     min_points         minimum shared points required to emit a match.
-    min_axis_ratio     reject views more foreshortened than this. On the real
-                       test set the observed axis ratio never went below
-                       0.203, so the historical default of 0.10 never fires.
-                       `prof.report()` prints the observed distribution so the
-                       threshold can be set from data before it is claimed as
-                       tuned.
-    polish_rounds      max runner-up-peak substitution rounds. 1 round already
-                       matches 3 and 5 rounds on the real test set; kept low
-                       by default.
-
-    Adjacent-hole handling (see `prune_adjacent`)
-    ---------------------------------------------
-    Two holes a few degrees apart contribute nearly the same geometric
-    constraint, and their heat-map localisation errors are correlated because
-    they share receptive field. Treating them as two independent observations
-    over-weights that part of the ring.
-
-    "off"         emit everything (default; unchanged behaviour).
-    "downweight"  halve the weight of each member of a k-cluster (1/k).
-                  Statistically the right correction, changes no labelling
-                  decision, and costs about 0.1 ms/frame.
-
-    ("drop" and "static" thinning modes were removed: on the real test set
-    both improved the labelling-accuracy metric only by shrinking its
-    denominator -- the surviving points were easier by construction -- while
-    the actual rotation error got slightly worse. Don't reintroduce them
-    without also reporting pose error on the thinned point set, not just
-    labelling accuracy.)
-
-    Handedness / mirror search was removed entirely: the object's
-    front-facing direction is a mandatory external input to this pipeline,
-    so the viewing chirality is known a priori and there is no mirror
-    hypothesis to search or reject.
-
-    Pruning happens AFTER labelling, never before: the close pairs are what
-    make the ring's angular signature asymmetric, and removing them up front
-    would make the ring harder to label, not easier. Nothing is dropped if it
-    would take the point count below `min_points_after_prune`.
+    min_axis_ratio     reject views more foreshortened than this.
+    arbitrate_topk / tie_margin
+                       PnP arbitration: when the top two hypotheses are within
+                       `tie_margin`, up to `arbitrate_topk` of them are scored
+                       by the stereo PnP scorer.
+    polish_rounds      max runner-up-peak substitution rounds per view.
     """
 
     def __init__(
@@ -843,16 +542,10 @@ class StereoRingMatcher:
         min_axis_ratio: float = 0.10,
         arbitrate_topk: int = 3,
         tie_margin: float = 0.75,
-        polish_candidates: bool = True,
         polish_min_gain_px: float = 0.15,
         polish_rounds: int = 1,
         max_delta_rate: float = np.deg2rad(25.0),
-        prune_adjacent: str = "off",
-        adjacent_sep_deg: float = 25.0,
-        adjacent_pairs=None,
-        min_points_after_prune: int = 5,
         ransac_iters: int = 32,
-        profile: bool = False,
     ):
         self.model_xy = np.asarray(model_ring_xy, np.float64)
         # The face centre lies on the same plane, so it is a free extra
@@ -871,44 +564,17 @@ class StereoRingMatcher:
         self.min_axis_ratio = float(min_axis_ratio)
         self.arbitrate_topk = int(arbitrate_topk)
         self.tie_margin = float(tie_margin)
-        self.polish_candidates = bool(polish_candidates)
         self.polish_min_gain_px = float(polish_min_gain_px)
         self.polish_rounds = int(polish_rounds)
         self.max_delta_rate = float(max_delta_rate)
         self.ransac_iters = int(ransac_iters)
 
-        if prune_adjacent not in ("off", "downweight"):
-            raise ValueError(f"unknown prune_adjacent={prune_adjacent!r} "
-                              f"('drop'/'static' were removed, see class docstring)")
-        self.prune_adjacent = prune_adjacent
-        self.min_points_after_prune = int(min_points_after_prune)
-        if adjacent_pairs is not None:
-            self.clusters = [list(map(int, g)) for g in adjacent_pairs]
-            covered = {i for g in self.clusters for i in g}
-            self.clusters += [[i] for i in range(len(self.model_xy)) if i not in covered]
-        else:
-            self.clusters = find_angular_clusters(self.model_ang,
-                                                    np.deg2rad(adjacent_sep_deg))
-        self._cluster_of = np.arange(len(self.model_xy))
-        self._cluster_size = np.ones(len(self.model_xy))
-        for gi, g in enumerate(self.clusters):
-            for i in g:
-                self._cluster_of[i] = gi
-                self._cluster_size[i] = len(g)
-
-        self.prof = MatcherProfiler(enabled=profile)
         self._rng = np.random.default_rng(0)
-
         self.prev_delta = None
         self.prev_rate = 0.0
         self._misses = 0
 
     # ------------------------------------------------------------------ #
-    @property
-    def multiplicity(self) -> np.ndarray:
-        """Per model index, the size of its angular cluster (1 = isolated)."""
-        return self._cluster_size.copy()
-
     def reset(self):
         self.prev_delta = None
         self.prev_rate = 0.0
@@ -931,32 +597,16 @@ class StereoRingMatcher:
         self._misses = 0
 
     # ------------------------------------------------------------------ #
-    def _fail(self, code: str, reason: str, **kw) -> MatchResult:
-        self.prof.reasons[code] += 1
-        return MatchResult(ok=False, reason=reason, reason_code=code, **kw)
-
     def __call__(self, det, pose_scorer=None) -> MatchResult:
         """
         det : anything exposing .coords (2,K,2), .conf (2,K), .sigma (2,K),
-              .valid (2,K), .center (2,2) and optionally .cand_coords /
-              .cand_conf. See heatmap_processing.RingDetections.
+              .valid (2,K), .center (2,2) and .cand_coords (2,K,C,2).
+              See heatmap_processing.RingDetections.
         pose_scorer : optional callable(uv_left, uv_right, model_idx) -> float
               (lower better, e.g. stereo PnP reprojection error). Consulted
               only when the top two candidates are within `tie_margin` of
               each other.
         """
-        prof = self.prof
-        prof.frames += 1
-        with prof.stage("total"):
-            res = self._match(det, pose_scorer)
-        if res.ok:
-            prof.frames_ok += 1
-            prof.reasons[Reason.OK] += 1
-            prof.n_points.append(res.n)
-        return res
-
-    def _match(self, det, pose_scorer) -> MatchResult:
-        prof = self.prof
         coords = np.asarray(det.coords, np.float64)
         conf = np.asarray(det.conf, np.float64)
         sigma = np.asarray(det.sigma, np.float64)
@@ -966,77 +616,44 @@ class StereoRingMatcher:
         shared = valid[0] & valid[1]
         ch = np.where(shared)[0]
         if len(ch) < self.min_points:
-            return self._fail(Reason.FEW_CHANNELS,
-                               f"only {len(ch)} channels in both views")
+            return MatchResult(ok=False, reason=f"only {len(ch)} channels in both views")
 
         ptsL, ptsR = coords[0][ch], coords[1][ch]
         wL = conf[0][ch] / np.maximum(sigma[0][ch], 0.25)
         wR = conf[1][ch] / np.maximum(sigma[1][ch], 0.25)
 
-        with prof.stage("whiten"):
-            cL, TL, _ = robust_whitening(ptsL, center[0], self.ransac_iters, rng=self._rng)
-            cR, TR, _ = robust_whitening(ptsR, center[1], self.ransac_iters, rng=self._rng)
-            angL = whitened_angles(ptsL, cL, TL)
-            angR = whitened_angles(ptsR, cR, TR)
-            ratio = min(_axis_ratio(TL), _axis_ratio(TR))
-
-        prof.axis_ratios.append(ratio)
+        cL, TL, _ = robust_whitening(ptsL, center[0], self.ransac_iters, rng=self._rng)
+        cR, TR, _ = robust_whitening(ptsR, center[1], self.ransac_iters, rng=self._rng)
+        angL = whitened_angles(ptsL, cL, TL)
+        angR = whitened_angles(ptsR, cR, TR)
+        ratio = min(_axis_ratio(TL), _axis_ratio(TR))
         if self.min_axis_ratio > 0 and ratio < self.min_axis_ratio:
-            prof.axis_gate_fired += 1
-            return self._fail(Reason.EDGE_ON,
-                               f"view too close to edge-on (ellipse axis ratio "
-                               f"{ratio:.3f} < {self.min_axis_ratio:.3f})",
-                               axis_ratio=ratio)
+            return MatchResult(ok=False, reason=f"view too close to edge-on (ellipse axis ratio "
+                                                f"{ratio:.3f} < {self.min_axis_ratio:.3f})")
 
         order = np.argsort(angL)
         aL, aR = angL[order], angR[order]
-
-        with prof.stage("enumerate"):
-            hyps, n_all, n_run = cyclic_match(
-                self.model_ang, aL, aR, self.gate, self.skip_cost, self.topk)
-            prof.hyp_enumerated += n_all
-            prof.hyp_searched += n_run
-
-        with prof.stage("score"):
-            scored = self._score(hyps, aL, ptsL, ptsR, wL, wR, order, center,
-                                  len(ch), ratio)
-
+        hyps = cyclic_match(self.model_ang, aL, aR, self.gate, self.skip_cost, self.topk)
         if not hyps:
-            return self._fail(Reason.NO_CYCLIC, "no cyclic-order-consistent labelling")
+            return MatchResult(ok=False, reason="no cyclic-order-consistent labelling")
+        scored = self._score(hyps, aL, ptsL, ptsR, wL, wR, order, center, len(ch))
         if not scored:
-            return self._fail(Reason.NO_HOMOGRAPHY,
-                               "no labelling explainable by a homography")
+            return MatchResult(ok=False, reason="no labelling explainable by a homography")
 
-        best = scored[0]
-
-        with prof.stage("arbitrate"):
-            best = self._arbitrate(scored, best, pose_scorer, ch, order,
-                                    ptsL, ptsR, wL, wR)
-
+        best = self._arbitrate(scored, pose_scorer, ch, order, ptsL, ptsR, wL, wR)
         res = self._assemble(best, ch, order, ptsL, ptsR, wL, wR)
         if not res.ok:
-            self.prof.reasons[res.reason_code] += 1
             return res
-
-        if self.polish_candidates:
-            with prof.stage("polish"):
-                res = self._polish(res, det)
+        res = self._polish(res, det)
 
         worst = max(res.rms_left, res.rms_right)
         if worst > self.max_rms_px:
-            return self._fail(Reason.RMS, f"homography rms {worst:.2f}px exceeds "
-                                          f"{self.max_rms_px:.2f}px", delta=res.delta)
-
-        if self.prune_adjacent != "off":
-            with prof.stage("prune"):
-                res = self._prune(res)
-            if not res.ok:
-                self.prof.reasons[res.reason_code] += 1
-                return res
+            return MatchResult(ok=False, delta=res.delta,
+                               reason=f"homography rms {worst:.2f}px exceeds {self.max_rms_px:.2f}px")
         return res
 
     # ------------------------------------------------------------------ #
-    def _score(self, hyps, aL, ptsL, ptsR, wL, wR, order, center, n_ch, ratio):
+    def _score(self, hyps, aL, ptsL, ptsR, wL, wR, order, center, n_ch):
         """Homography re-scoring of the DP survivors, plus the temporal term."""
         scored = []
         pL, pR = ptsL[order], ptsR[order]
@@ -1053,34 +670,26 @@ class StereoRingMatcher:
             score += self.angle_weight * np.degrees(h["cost"] / max(n_ass, 1)) * 0.1
             score += self.missing_penalty * (n_ch - n_ass)
             score += self._temporal_penalty(delta)
-            scored.append(dict(h=h, rmsL=rmsL, rmsR=rmsR, delta=delta, score=score,
-                                axis_ratio=ratio))
+            scored.append(dict(h=h, rmsL=rmsL, rmsR=rmsR, delta=delta, score=score))
         scored.sort(key=lambda d: d["score"])
         return scored
 
-    # ------------------------------------------------------------------ #
-    def _arbitrate(self, scored, best, pose_scorer, ch, order, ptsL, ptsR, wL, wR):
+    def _arbitrate(self, scored, pose_scorer, ch, order, ptsL, ptsR, wL, wR):
         """
-        Real geometric arbitration, used only as a tie-break. A PnP scorer is
-        a stronger test than the homography (6 DoF and a real camera model vs
-        8 DoF), but running it on every frame HURTS on continuous sequences:
-        it overrules the temporal continuity term on frames where the two
-        labellings are genuinely near-degenerate, and near-degenerate is
-        exactly when continuity is the more reliable evidence. So it is
-        consulted only when the top two hypotheses are within `tie_margin`.
+        Geometric tie-break. A PnP scorer is a stronger test than the
+        homography, but running it on every frame hurts on continuous
+        sequences (it overrules the temporal term exactly where continuity is
+        the more reliable evidence), so it is consulted only when the top two
+        hypotheses are within `tie_margin`.
         """
-        prof = self.prof
+        best = scored[0]
         if pose_scorer is None:
             return best
-        close = len(scored) > 1 and (scored[1]["score"] - scored[0]["score"]) < self.tie_margin
-        prof.arb_close_frames += int(close)
-        if not close:
+        if not (len(scored) > 1 and (scored[1]["score"] - scored[0]["score"]) < self.tie_margin):
             return best
-        prof.arb_frames += 1
 
         tied = [x for x in scored
                 if x["score"] - scored[0]["score"] < self.tie_margin][:self.arbitrate_topk]
-
         costs = []
         for s in tied:
             r = self._assemble(s, ch, order, ptsL, ptsR, wL, wR)
@@ -1091,15 +700,10 @@ class StereoRingMatcher:
                 costs.append(float(pose_scorer(r.uv_left, r.uv_right, r.model_idx)))
             except Exception:
                 costs.append(float("inf"))
-        prof.arb_candidates += len(costs)
         if costs and np.isfinite(min(costs)):
-            win = tied[int(np.argmin(costs))]
-            if win is not best:
-                prof.arb_changed += 1
-            return win
+            return tied[int(np.argmin(costs))]
         return best
 
-    # ------------------------------------------------------------------ #
     def _hfit(self, uv, labels, w, center_uv):
         lab = np.r_[labels, self._center_slot]
         uva = np.vstack([uv, np.asarray(center_uv, np.float64).reshape(1, 2)])
@@ -1126,8 +730,7 @@ class StereoRingMatcher:
         lab_sorted = s["h"]["labels"]
         sel = lab_sorted >= 0
         if int(sel.sum()) < self.min_points:
-            return MatchResult(ok=False, reason="too few assigned after labelling",
-                                reason_code=Reason.FEW_ASSIGNED)
+            return MatchResult(ok=False, reason="too few assigned after labelling")
 
         model_idx = lab_sorted[sel]
         pos = order[sel]
@@ -1142,10 +745,7 @@ class StereoRingMatcher:
             w_right=wR[pos][srt],
             rms_left=float(s["rmsL"]),
             rms_right=float(s["rmsR"]),
-            score=float(s["score"]),
             delta=float(s["delta"]),
-            axis_ratio=float(s.get("axis_ratio", 1.0)),
-            reason_code=Reason.OK,
         )
 
     # ------------------------------------------------------------------ #
@@ -1173,8 +773,6 @@ class StereoRingMatcher:
         reprojection rms, repeat up to `polish_rounds` times, stop when
         nothing gains more than `polish_min_gain_px`.
         """
-        prof = self.prof
-        prof.polish_frames += 1
         cand = getattr(det, "cand_coords", None)
         if cand is None:
             return res
@@ -1186,7 +784,6 @@ class StereoRingMatcher:
         C = cand.shape[2] - 1
         centre = np.asarray(det.center, np.float64)
         rows = np.arange(n)
-        total_swapped = 0
 
         for view in (0, 1):
             uv = res.uv_left if view == 0 else res.uv_right
@@ -1207,294 +804,9 @@ class StereoRingMatcher:
                 if np.allclose(alt[pi, ci], uv[pi]):
                     break
                 uv[pi] = alt[pi, ci]
-                prof.polish_gains.append(base - float(rms[j]))
                 base = float(rms[j])
-                total_swapped += 1
             if view == 0:
                 res.rms_left = base
             else:
                 res.rms_right = base
-
-        res.n_swapped = total_swapped
-        prof.polish_channels += total_swapped
-        prof.polish_fired_frames += int(total_swapped > 0)
         return res
-
-    # ------------------------------------------------------------------ #
-    def _prune(self, res: MatchResult) -> MatchResult:
-        """
-        Down-weight tightly-clustered holes. Runs on the FINAL shared
-        labelling, so whatever is reweighted is reweighted in both views by
-        construction. Only "downweight" remains: it changes no labelling
-        decision (no points are dropped), so `res.rms_left/right` do not need
-        to be refit.
-        """
-        prof = self.prof
-        prof.prune_frames += 1
-        if res.n == 0:
-            return res
-        cl = self._cluster_of[res.model_idx]
-        uniq, inv, counts = np.unique(cl, return_inverse=True, return_counts=True)
-        if (counts == 1).all():
-            return res
-
-        scale = 1.0 / counts[inv]
-        res.w_left = res.w_left * scale
-        res.w_right = res.w_right * scale
-        prof.prune_fired_frames += 1
-        return res
-
-    # ------------------------------------------------------------------ #
-    def plot(self, match: MatchResult, output_path: str = None, figsize=(11, 5.2)):
-        """
-        Side-by-side left/right debug view of a ring-matching result:
-        matched detections (blue, labelled by model index and joined in TRUE
-        cyclic order) versus the model ring reprojected through the per-view
-        homography fitted to the winning labelling (orange dashed, with any
-        unmatched model slots marked).
-
-        COST: roughly 6x the entire matcher. Never call inside a timed or
-        production path.
-        """
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        fig, (axL, axR) = plt.subplots(1, 2, figsize=figsize)
-
-        if not match.ok or match.n == 0:
-            for ax, name in ((axL, "left"), (axR, "right")):
-                ax.set_title(f"{name}: NO MATCH", fontsize=10)
-                ax.text(0.5, 0.5, f"reason:\n{match.reason or '(unknown)'}",
-                        ha="center", va="center", wrap=True, fontsize=10,
-                        transform=ax.transAxes, color="crimson")
-                ax.set_xticks([]); ax.set_yticks([])
-            fig.suptitle("Ring match FAILED", color="crimson")
-            fig.tight_layout()
-            if output_path:
-                fig.savefig(output_path, dpi=140)
-            plt.close(fig)
-            return fig
-
-        HL = _dlt_homography(self.model_xy[match.model_idx], match.uv_left, match.w_left)
-        HR = _dlt_homography(self.model_xy[match.model_idx], match.uv_right, match.w_right)
-
-        _plot_ring_view(axL, match, self.model_xy, self.model_ang, match.uv_left,
-                         f"LEFT rms={match.rms_left:.2f}px n={match.n}", HL)
-        _plot_ring_view(axR, match, self.model_xy, self.model_ang, match.uv_right,
-                         f"RIGHT rms={match.rms_right:.2f}px n={match.n}", HR)
-
-        drop = (f" dropped={list(map(int, match.dropped_model_idx))}"
-                if len(match.dropped_model_idx) else "")
-        fig.suptitle(
-            f"delta={np.degrees(match.delta):.1f} deg axis_ratio={match.axis_ratio:.2f} "
-            f"score={match.score:.2f} swaps={match.n_swapped}{drop}",
-            fontsize=10,
-        )
-
-        fig.tight_layout()
-        if output_path:
-            fig.savefig(output_path, dpi=140)
-        plt.close(fig)
-        return fig
-
-
-def _plot_ring_view(ax, match: MatchResult, model_xy, model_ang, uv, title, H):
-    ax.set_title(title, fontsize=10)
-    ax.invert_yaxis()
-    ax.set_aspect("equal")
-
-    if uv is not None and len(uv):
-        ax.scatter(uv[:, 0], uv[:, 1], s=45, c="tab:blue", zorder=3, label="matched detections")
-        for (x, y), mi in zip(uv, match.model_idx):
-            ax.annotate(str(int(mi)), (x, y), textcoords="offset points",
-                        xytext=(5, 5), fontsize=8, color="tab:blue")
-
-    cyc = np.argsort(model_ang)
-    pos_of_model = {int(m): i for i, m in enumerate(match.model_idx)}
-    pts_in_cyc = [uv[pos_of_model[int(slot)]] for slot in cyc if int(slot) in pos_of_model]
-    pts_in_cyc = np.array(pts_in_cyc)
-    if len(pts_in_cyc) >= 2:
-        closed = np.vstack([pts_in_cyc, pts_in_cyc[:1]])
-        ax.plot(closed[:, 0], closed[:, 1], "-", color="tab:blue", lw=1.0,
-                alpha=0.6, zorder=2)
-
-    if H is not None:
-        proj_all = _apply_H(H, model_xy)
-        cyc = np.argsort(model_ang)
-        ring = np.vstack([proj_all[cyc], proj_all[cyc[:1]]])
-        ax.plot(ring[:, 0], ring[:, 1], "--", color="tab:orange", lw=1.2,
-                alpha=0.9, zorder=2, label="model reprojected via fitted H")
-        ax.scatter(proj_all[:, 0], proj_all[:, 1], s=15, c="tab:orange",
-                   marker="x", zorder=3)
-        present = set(match.model_idx.tolist())
-        for i in range(len(model_xy)):
-            if i not in present:
-                ax.annotate(f"{i}(missing)", proj_all[i], textcoords="offset points",
-                            xytext=(5, -8), fontsize=7, color="tab:orange")
-
-    ax.legend(fontsize=7, loc="best")
-
-
-# --------------------------------------------------------------------------- #
-def gt_correspondence(gt_uv_left, gt_uv_right, model_idx):
-    """
-    The ground-truth 2D points are produced by projecting the model in model
-    index order, so their correspondence is the identity.
-    """
-    idx = np.asarray(model_idx, np.int64)
-    return np.asarray(gt_uv_left, np.float64)[idx], np.asarray(gt_uv_right, np.float64)[idx]
-
-
-# --------------------------------------------------------------------------- #
-# labelling accuracy (EVALUATION MODE ONLY)
-# --------------------------------------------------------------------------- #
-
-class LabellingEvaluator:
-    """
-    Scores the matcher's labelling against ground truth and tabulates why
-    frames were rejected. Evaluation-mode only -- nothing here runs, or needs
-    to run, on the production path.
-
-    Two different questions are answered:
-
-    1. Per-detection accuracy: of all the individual detections the matcher
-       assigned, what fraction carry the right model index?
-    2. Per-frame exact accuracy: on what fraction of frames was EVERY assigned
-       detection correct?
-
-    Correctness is decided by nearest neighbour, not a pixel tolerance: scale
-    free as the object moves in depth, and it targets the only error that
-    matters -- a swap between two holes.
-
-    It also reports how often the matcher overruled the network's channel
-    index, and whether that was a correction or a corruption.
-    """
-
-    def __init__(self, name: str = "labelling"):
-        self.name = name
-        self.reset()
-
-    def reset(self):
-        self.frames = 0
-        self.frames_matched = 0
-        self.reasons = Counter()
-
-        self.det_total = 0
-        self.det_correct = 0
-        self.frames_scored = 0
-        self.frames_exact = 0
-        self.frames_all_ten = 0
-        self.per_frame_acc = []
-
-        self.override_total = 0
-        self.override_correct = 0
-        self.agree_total = 0
-        self.agree_correct = 0
-
-        self.n_assigned = []
-        self.skipped_frames = []
-
-    # ------------------------------------------------------------------ #
-    def add(self, match: MatchResult, gt_uv_left=None, gt_uv_right=None,
-            frame_idx: int = None, n_model: int = None):
-        """
-        match   : the MatchResult for this frame.
-        gt_uv_* : (M, 2) GT projections in MODEL INDEX order, in the SAME
-                  (cropped) pixel frame as `match.uv_*`. Omit to record only
-                  the rejection breakdown and the override rate.
-        """
-        self.frames += 1
-        code = match.reason_code or ("ok" if match.ok else "uncoded")
-        self.reasons[code] += 1
-        if not match.ok:
-            if frame_idx is not None:
-                self.skipped_frames.append(int(frame_idx))
-            return
-        self.frames_matched += 1
-        self.n_assigned.append(match.n)
-
-        if gt_uv_left is None or gt_uv_right is None:
-            agree = match.model_idx == match.channel_idx
-            self.override_total += int((~agree).sum())
-            self.agree_total += int(agree.sum())
-            return
-
-        gl = np.asarray(gt_uv_left, np.float64)
-        gr = np.asarray(gt_uv_right, np.float64)
-
-        nl = np.argmin(np.linalg.norm(match.uv_left[:, None, :] - gl[None, :, :], axis=2), axis=1)
-        nr = np.argmin(np.linalg.norm(match.uv_right[:, None, :] - gr[None, :, :], axis=2), axis=1)
-        correct = (nl == match.model_idx) & (nr == match.model_idx)
-
-        self.det_total += match.n
-        self.det_correct += int(correct.sum())
-        self.frames_scored += 1
-        self.frames_exact += int(correct.all())
-        if n_model is not None:
-            self.frames_all_ten += int(correct.all() and match.n == n_model)
-        self.per_frame_acc.append(float(correct.mean()) if match.n else 0.0)
-
-        agree = match.model_idx == match.channel_idx
-        self.agree_total += int(agree.sum())
-        self.agree_correct += int((agree & correct).sum())
-        self.override_total += int((~agree).sum())
-        self.override_correct += int((~agree & correct).sum())
-
-    # ------------------------------------------------------------------ #
-    def report(self, stream=None) -> str:
-        f = max(self.frames, 1)
-        L = [f"=== {self.name} evaluation ===",
-             f"frames seen: {self.frames} matched: {self.frames_matched} "
-             f"({100.0 * self.frames_matched / f:.1f}%)"]
-
-        L.append("")
-        L.append("-- rejection breakdown --")
-        L.append(f"  {'reason':<28s} {'frames':>7s} {'share':>8s}")
-        for code, k in sorted(self.reasons.items(), key=lambda kv: -kv[1]):
-            if code == Reason.OK:
-                continue
-            L.append(f"  {code:<28s} {k:7d} {100.0 * k / f:7.1f}%")
-        if len(self.reasons) <= 1:
-            L.append("  (no rejections)")
-
-        if self.frames_scored:
-            L.append("")
-            L.append("-- labelling accuracy vs ground truth --")
-            L.append(f"  per-detection : {self.det_correct}/{self.det_total} "
-                      f"({100.0 * self.det_correct / max(self.det_total, 1):.2f}%)")
-            L.append(f"  per-frame exact (all assigned correct): "
-                      f"{self.frames_exact}/{self.frames_scored} "
-                      f"({100.0 * self.frames_exact / self.frames_scored:.2f}%)")
-            if self.frames_all_ten:
-                L.append(f"  per-frame complete+exact (all model points assigned "
-                          f"AND correct): {self.frames_all_ten}/{self.frames_scored} "
-                          f"({100.0 * self.frames_all_ten / self.frames_scored:.2f}%)")
-            acc = np.asarray(self.per_frame_acc)
-            L.append(f"  per-frame accuracy: mean {acc.mean():.4f} "
-                      f"p5 {np.percentile(acc, 5):.4f} min {acc.min():.4f}")
-            n = np.asarray(self.n_assigned)
-            L.append(f"  points assigned : mean {n.mean():.2f} min {n.min()} max {n.max()}")
-
-        if self.override_total or self.agree_total:
-            L.append("")
-            L.append("-- matcher vs heat-map channel index --")
-            tot = self.override_total + self.agree_total
-            L.append(f"  agreed with the channel : {self.agree_total}/{tot} "
-                      f"({100.0 * self.agree_total / max(tot, 1):.2f}%)")
-            L.append(f"  overrode the channel    : {self.override_total}/{tot} "
-                      f"({100.0 * self.override_total / max(tot, 1):.2f}%)")
-            if self.frames_scored:
-                L.append(f"  of those overrides, correct: {self.override_correct}/"
-                          f"{max(self.override_total, 1)} "
-                          f"({100.0 * self.override_correct / max(self.override_total, 1):.2f}%)")
-                L.append(f"  when it agreed, correct: {self.agree_correct}/"
-                          f"{max(self.agree_total, 1)} "
-                          f"({100.0 * self.agree_correct / max(self.agree_total, 1):.2f}%)")
-
-        text = "\n".join(L)
-        if stream is None:
-            print(text)
-        else:
-            stream.write(text + "\n")
-        return text

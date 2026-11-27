@@ -3,10 +3,46 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+import math
+
 import torch
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+
+
+def _quantile_lastdim(x: torch.Tensor, q: float) -> torch.Tensor:
+    """
+    Exact drop-in for `torch.quantile(x, q, dim=-1)` (linear interpolation),
+    computed with one or two `kthvalue` selections instead of a full sort.
+
+    torch.quantile sorts every row, then lerps between the two order
+    statistics at rank q*(n-1). Selecting just those two order statistics
+    returns the same values, and torch.lerp with the same weight gives the
+    same result.
+    """
+    n = x.shape[-1]
+    rank = q * (n - 1)
+    lo = int(math.floor(rank))
+    hi = min(lo + 1, n - 1)
+    weight = rank - lo
+    v_lo = torch.kthvalue(x, lo + 1, dim=-1).values          # kthvalue is 1-indexed
+    if weight == 0.0 or hi == lo:
+        return v_lo
+    v_hi = torch.kthvalue(x, hi + 1, dim=-1).values
+    return torch.lerp(v_lo, v_hi, torch.full_like(v_lo, weight))
+
+
+def _top_peaks(x: torch.Tensor, n: int):
+    """
+    Top-n values and flat indices along the last dim, best first. Equal values
+    are ordered by the LOWEST index, on every device. fp16 heatmaps often have
+    two neighbouring pixels with exactly the same peak value; `topk` breaks
+    such ties differently on CPU and GPU, which moved the refinement window by
+    a pixel. A stable descending sort makes the choice deterministic.
+    """
+    vals, idx = torch.sort(x, dim=-1, descending=True, stable=True)
+    return vals[..., :n], idx[..., :n]
 
 
 @dataclass
@@ -47,10 +83,6 @@ class RingDetections:
     def num_channels(self) -> int:
         return self.coords.shape[1]
 
-    def weights(self) -> torch.Tensor:
-        """(B, K) PnP weights: confident and tightly localised -> heavy."""
-        return self.conf / torch.clamp(self.sigma, min=0.25)
-
     def center_weights(self) -> torch.Tensor:
         return self.center_conf / torch.clamp(self.center_sigma, min=0.25)
 
@@ -60,10 +92,6 @@ class RingDetections:
             if isinstance(v, torch.Tensor):
                 setattr(self, f_, v.to(device))
         return self
-
-    def reason_for(self, b: int, k: int) -> str:
-        """Convenience accessor: reasoning string for view b, channel k."""
-        return self.reasons[b][k]
 
     # Visualization
     def plot(self, images: torch.Tensor, output_path: str, view: Optional[int] = None,
@@ -81,7 +109,7 @@ class RingDetections:
         For invalid channels, when ``show_reason`` is True the stored
         ``reasons`` string is used as the point's text label instead of the
         confidence value, so it's immediately visible *why* a channel was
-        rejected (dead peak, low confidence, centre leakage, NMS duplicate).
+        rejected (dead peak, low confidence, NMS duplicate).
         """
         import textwrap
 
@@ -153,24 +181,20 @@ class HeatmapProcessor:
                        marked invalid rather than hallucinated.
     dup_dist           two channels peaking within this many px are treated
                        as the same physical hole; the weaker one is dropped.
-    center_exclusion   a ring peak this close to the centre channel's peak is
-                       centre leakage, not a hole. Set to 0 to disable.
-    subtract_center    subtract the centre channel from the ring channels
-                       (the old behaviour) before peak-picking.
+
+    The centre channel is subtracted from the ring channels before
+    peak-picking, so centre leakage cannot become a hole detection.
     """
 
     def __init__(self, bg_quantile: float = 0.50, peak_radius: int = 3,
                  centroid_radius: int = 2, n_candidates: int = 3,
-                 min_conf: float = 0.05, dup_dist: float = 2.0,
-                 center_exclusion: float = 4.0, subtract_center: bool = True):
+                 min_conf: float = 0.05, dup_dist: float = 2.0):
         self.bg_quantile = float(bg_quantile)
         self.peak_radius = int(peak_radius)
         self.centroid_radius = int(centroid_radius)
         self.n_candidates = int(n_candidates)
         self.min_conf = float(min_conf)
         self.dup_dist = float(dup_dist)
-        self.center_exclusion = float(center_exclusion)
-        self.subtract_center = bool(subtract_center)
 
     @torch.no_grad()
     def __call__(self, prediction: torch.Tensor, _build_reasons=False) -> RingDetections:
@@ -178,6 +202,9 @@ class HeatmapProcessor:
         prediction : (B, C, H, W) or (C, H, W) raw network output. Channel
                      C-1 is the face-centre channel; 0..C-2 are the holes.
         Everything stays on prediction.device / dtype float32 the whole way.
+        Pass the heatmaps while they are still on the GPU and call
+        `.to("cpu")` on the returned RingDetections: nothing in here forces a
+        host sync, so the only transfer is that final small copy.
         """
         if prediction.ndim == 3:
             prediction = prediction.unsqueeze(0)
@@ -194,15 +221,14 @@ class HeatmapProcessor:
         raw_peak_all = hm.reshape(B, C, -1).amax(dim=2)              # (B, C)
 
         flat = hm.reshape(B, C, -1)
-        bg = torch.quantile(flat, self.bg_quantile, dim=2).reshape(B, C, 1, 1)
+        # Same value as torch.quantile(flat, q, dim=2), without the full sort.
+        bg = _quantile_lastdim(flat, self.bg_quantile).reshape(B, C, 1, 1)
         proc = torch.clamp(hm - bg, min=0.0)
         mx = proc.amax(dim=(2, 3), keepdim=True)
         proc = proc / (mx + 1e-6)
 
         center_map = proc[:, -1]                                     # (B, H, W)
-        ring = proc[:, :K]                                           # (B, K, H, W)
-        if self.subtract_center:
-            ring = torch.clamp(ring - center_map.unsqueeze(1), min=0.0)
+        ring = torch.clamp(proc[:, :K] - center_map.unsqueeze(1), min=0.0)   # (B, K, H, W)
 
         rp = self.peak_radius
         pooled = F.max_pool2d(ring.reshape(B * K, 1, H, W), kernel_size=2 * rp + 1,
@@ -210,7 +236,7 @@ class HeatmapProcessor:
         is_max = (ring >= pooled - 1e-9) & (ring > 0)
 
         masked = torch.where(is_max, ring, torch.full_like(ring, -1.0))
-        top_val, top_idx = masked.reshape(B, K, -1).topk(n_cand, dim=2)       # (B,K,n)
+        top_val, top_idx = _top_peaks(masked.reshape(B, K, -1), n_cand)      # (B,K,n), ties -> lowest index
         top_y = torch.div(top_idx, W, rounding_mode="floor")
         top_x = top_idx % W
 
@@ -333,8 +359,7 @@ class HeatmapProcessor:
         Build a (B, K) nested list of human-readable strings explaining why
         each channel was marked invalid. Priority mirrors the order the
         checks are actually applied in __call__: dead peak -> low confidence
-        -> centre leakage -> cross-channel NMS duplicate. Valid channels get
-        an empty string.
+        -> cross-channel NMS duplicate. Valid channels get an empty string.
         """
         B, K = dead.shape
         dead_l = dead.detach().cpu().tolist()
