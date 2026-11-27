@@ -47,7 +47,7 @@ class KeypointPredictor:
         )
         with autocast_ctx:
             logits = self.model(tensor)
-        return torch.sigmoid(logits)
+        return logits
 
     @torch.no_grad()
     def forward(self, image):

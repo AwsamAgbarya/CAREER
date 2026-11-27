@@ -106,7 +106,7 @@ from interface_detector import InterfaceDetector
 from Keypoint_detector import KeypointPredictor
 
 from heatmap_processing import HeatmapProcessor
-from stereo_keypoint_filter import StereoRingMatcher, gt_correspondence
+from stereo_keypoint_filter import StereoRingMatcher, gt_correspondence, LabellingEvaluator
 from pose_predictor import StereoPnPPoseEstimator
 from temporal import PoseTracker, quality_from_result
 from evaluation import PoseEvaluator, wrap_deg, StageTimer, Mode
@@ -135,7 +135,7 @@ def parse_args():
     p.add_argument('--rest-pose-json', default=None)
 
     # ---- robustness knobs ------------------------------------------------
-    p.add_argument('--max-reproj-px', type=float, default=8.0, help='reject the frame above this stereo reprojection RMS')
+    p.add_argument('--max-reproj-px', type=float, default=5.0, help='reject the frame above this stereo reprojection RMS')
     p.add_argument('--max-rot-step-deg', type=float, default=20.0, help='largest per-frame rotation the object can make; the temporal gate rejects anything bigger')
     p.add_argument('--max-trans-step', type=float, default=0.1, help='same for translation, in model units (m)')
     p.add_argument('--no-smoothing', action='store_true', help='log the raw PnP pose instead of the tracker-smoothed one')
@@ -228,7 +228,8 @@ def main():
     predictor = KeypointPredictor(weights=args.vmamba_weights, num_keypoints=11, device=device, input_size=args.crop_size)
     # Post-processing
     processor = HeatmapProcessor()
-    matcher = StereoRingMatcher(ring_xy)
+    matcher = StereoRingMatcher(ring_xy, profile=(mode != Mode.PRODUCTION))
+    lab_eval = LabellingEvaluator("ring labelling") if evaluate else None
     # PnP
     estimator = StereoPnPPoseEstimator(
         camera_matrix_left=K_left_np.copy(), camera_matrix_right=K_right_np.copy(),
@@ -288,9 +289,9 @@ def main():
 
         # Heatmap processing
         with timer.stage("heatmap_processing"):
-            det = processor(heatmaps)
-            if verbose:
-                det.plot(cropped_img, os.path.join(output_dir, f'view_{i:04d}_heatmaps.png'))
+            det = processor(heatmaps, _build_reasons=verbose)
+        if verbose:
+            det.plot(cropped_img, os.path.join(output_dir, f'view_{i:04d}_heatmaps.png'))
 
         # Estimated temporal movement
         predicted = None if args.no_temporal else tracker.predict()
@@ -302,22 +303,28 @@ def main():
                 return estimator.score_correspondence(uL, uR, model_np[mi], predicted_pose=predicted)
             # Match the stereo hole indices
             match = matcher(det, pose_scorer=_scorer)
-            fig = matcher.plot(match, output_path=os.path.join(output_dir, f'view_{i:04d}_ring.png'))
-            if not match.ok:
-                if mode != Mode.PRODUCTION:
-                    print(f"Frame {i}: no consistent labelling ({match.reason})")
-                if evaluate:
-                    evaluator.add_skipped_frame(i)
-                matcher.commit(match)
-                tracker.miss()
-                continue
-            # Labelled points
-            object_pts = np.vstack([model_np[match.model_idx], center_3d_rest_np])
-            uv_left = np.vstack([match.uv_left, det.center[0]])
-            uv_right = np.vstack([match.uv_right, det.center[1]])
-            # Confidence of labels
-            w_left = np.concatenate([match.w_left, [det.center_weights()[0]]])
-            w_right = np.concatenate([match.w_right, [det.center_weights()[1]]])
+        if verbose:
+            matcher.plot(match, output_path=os.path.join(output_dir, f'view_{i:04d}_ring.png'))
+        if not match.ok:
+            if mode != Mode.PRODUCTION:
+                print(f"Frame {i}: no consistent labelling ({match.reason})")
+            if evaluate:
+                evaluator.add_skipped_frame(i)
+            matcher.commit(match)
+            tracker.miss()
+            continue
+        # Labelled points
+        object_pts = np.vstack([model_np[match.model_idx], center_3d_rest_np])
+        uv_left = np.vstack([match.uv_left, det.center[0]])
+        uv_right = np.vstack([match.uv_right, det.center[1]])
+        # Confidence of labels
+        w_left = np.concatenate([match.w_left, [det.center_weights()[0]]])
+        w_right = np.concatenate([match.w_right, [det.center_weights()[1]]])
+
+        if lab_eval is not None:
+            gt = _gt_projections(view_model, model_np, K_left_np, K_right_np, cx_off_L, cy_off_L, cx_off_R, cy_off_R)   # (11,2), (11,2)
+            if gt is not None:
+                lab_eval.add(match, gt[0][:10], gt[1][:10],frame_idx=i, n_model=10)
 
         # PnP Estimation
         with timer.stage("pnp_estimation"):
@@ -415,11 +422,33 @@ def main():
                   "is INVERTED. An inverted sign keeps the flipped pose and "
                   "rejects the correct one, while reporting excellent "
                   "reprojection errors throughout.")
-
     timer.report()
     if evaluate:
         evaluator.write_report()
+        matcher.prof.report() 
 
+def _gt_projections(view_model, model_np, K_left, K_right,
+                       cx_off_L, cy_off_L, cx_off_R, cy_off_R):
+    try:
+        R_obj = np.array(view_model['object_rotation_matrix'], np.float64)
+        wl = np.array(view_model['left_w2c_base'], np.float64)
+        wr = np.array(view_model['right_w2c_base'], np.float64)
+    except (KeyError, TypeError):
+        return None
+
+    X = np.c_[model_np @ R_obj.T, np.ones(len(model_np))]
+
+    def proj(w2c, K, ox, oy):
+        c = X @ w2c.T
+        c = c[:, :3] / c[:, 3:]
+        c = c @ K.T
+        uv = c[:, :2] / c[:, 2:]
+        return uv - np.array([ox, oy])            # full-image -> crop pixels
+
+    gt_L = proj(wl, K_left, cx_off_L, cy_off_L)
+    gt_R = proj(wr, K_right, cx_off_R, cy_off_R)
+    return gt_L, gt_R
+    
 def _gt_keypoint_error(view_model, model_np, K_left, K_right, match,
                        cx_off_L, cy_off_L, cx_off_R, cy_off_R):
     """
